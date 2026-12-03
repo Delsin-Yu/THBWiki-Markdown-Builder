@@ -291,7 +291,7 @@ internal partial class Program
 
                 var sourceComment = linkedTitleModel.HtmlFilePath is null
                     ? "<!-- source html: (missing from dump; stub from titles.json) -->"
-                    : $"<!-- source html: {linkedTitleModel.HtmlFilePath} -->";
+                    : $"<!-- source html: {GetSourceComment(linkedTitleModel.HtmlFilePath)} -->";
 
                 await writer.WriteLineAsync(
                     $"""
@@ -311,6 +311,8 @@ internal partial class Program
 
                     var parserOutput =
                         htmlDocument.DocumentNode.Descendants("div").First(node => node.HasClass("mw-parser-output"));
+
+                    SanitizePrivateInfo(parserOutput);
 
                     await ParseChildrenAsync(parserOutput, writer, 0);
                 }
@@ -391,70 +393,97 @@ internal partial class Program
 
         private async Task ParseCharaListAsync(HtmlNode charaList, StreamWriter writer)
         {
-            // Interactive filter UI does not translate to Markdown; emit a readable table instead.
             var items = charaList.Descendants("div")
                 .Where(node => node.HasClass("chara-item") && node.GetAttributeValue("data-chara", null) != null)
                 .ToList();
+            if (items.Count == 0) return;
+
+            const int columns = 6;
 
             await writer.WriteLineAsync();
-            await writer.WriteLineAsync("| 姓名 | 日文名 | 英文名 | 别名 | 初登场作品 | 登场次数 | 分类 | 介绍 |");
-            await writer.WriteLineAsync("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            await writer.WriteLineAsync($"当前收录 **{items.Count}** 个角色。");
+            await writer.WriteLineAsync();
+            await writer.WriteLineAsync("<table>");
+            await writer.WriteLineAsync("<tbody>");
 
-            foreach (var item in items)
+            for (var index = 0; index < items.Count; index += columns)
             {
-                var cnNameNode = item.Descendants("a").FirstOrDefault(a => a.HasClass("chara-cnname"))
-                                 ?? item.Descendants("div")
-                                     .FirstOrDefault(d => d.HasClass("chara-linkbox"))
-                                     ?.Descendants("a")
-                                     .FirstOrDefault();
-
-                var nameText = HttpUtility.HtmlDecode(
-                    cnNameNode?.InnerText.Trim()
-                    ?? item.GetAttributeValue("data-chara", string.Empty)
-                );
-                var nameCell = nameText;
-                var nameHref = cnNameNode?.GetAttributeValue("href", null);
-                if (!string.IsNullOrEmpty(nameHref) && TryCreateLink(nameHref, false, out var nameLink))
-                    nameCell = $"[{EscapeMarkdownTableCell(nameText)}]({EscapeMarkdownLinkDestination(nameLink)})";
-                else
-                    nameCell = EscapeMarkdownTableCell(nameText);
-
-                var jp = EscapeMarkdownTableCell(TextOfClass(item, "chara-jpname"));
-                var en = EscapeMarkdownTableCell(TextOfClass(item, "chara-enname"));
-                var nick = EscapeMarkdownTableCell(
-                    NonEmpty(
-                        TextOfClass(item, "chara-nickname"),
-                        item.GetAttributeValue("data-nickname", string.Empty)
-                    )
-                );
-
-                var firstNode = item.Descendants("div").FirstOrDefault(d => d.HasClass("chara-first"));
-                var firstLinkNode = firstNode?.Descendants("a").FirstOrDefault();
-                var firstText = HttpUtility.HtmlDecode(
-                    firstLinkNode?.InnerText.Trim()
-                    ?? firstNode?.InnerText.Trim()
-                    ?? string.Empty
-                );
-                var firstCell = EscapeMarkdownTableCell(firstText);
-                var firstHref = firstLinkNode?.GetAttributeValue("href", null);
-                if (!string.IsNullOrEmpty(firstHref) && TryCreateLink(firstHref, false, out var firstLink))
-                    firstCell = $"[{EscapeMarkdownTableCell(firstText)}]({EscapeMarkdownLinkDestination(firstLink)})";
-
-                var showCount = EscapeMarkdownTableCell(
-                    NonEmpty(
-                        TextOfClass(item, "chara-showcount"),
-                        item.GetAttributeValue("data-showcount", string.Empty)
-                    )
-                );
-                var tag = EscapeMarkdownTableCell(item.GetAttributeValue("data-tag", string.Empty));
-                var desc = EscapeMarkdownTableCell(TextOfClass(item, "chara-desc"));
-
-                await writer.WriteLineAsync(
-                    $"| {nameCell} | {jp} | {en} | {nick} | {firstCell} | {showCount} | {tag} | {desc} |"
-                );
+                await writer.WriteLineAsync("<tr>");
+                foreach (var item in items.Skip(index).Take(columns))
+                {
+                    await writer.WriteAsync(BuildCharaCard(item));
+                }
+                await writer.WriteLineAsync("</tr>");
             }
 
+            await writer.WriteLineAsync("</tbody>");
+            await writer.WriteLineAsync("</table>");
             await writer.WriteLineAsync();
+            await writer.WriteLineAsync(
+                "<sub>本列表部分立绘由 忍忍nininn 制作，使用请标注原作者。数据来源：[THBWiki](https://thwiki.cc/)。</sub>"
+            );
+            await writer.WriteLineAsync();
+        }
+
+        private string BuildCharaCard(HtmlNode item)
+        {
+            var linkNode = item.Descendants("a").FirstOrDefault(a => a.HasClass("chara-cnname"))
+                           ?? item.Descendants("div")
+                               .FirstOrDefault(d => d.HasClass("chara-linkbox"))
+                               ?.Descendants("a")
+                               .FirstOrDefault();
+
+            var nameText = HttpUtility.HtmlDecode(
+                linkNode?.InnerText.Trim() ?? item.GetAttributeValue("data-chara", string.Empty)
+            );
+
+            var href = linkNode?.GetAttributeValue("href", null);
+            var link = string.Empty;
+            if (!string.IsNullOrEmpty(href) && TryCreateLink(href, false, out var createdLink))
+            {
+                link = createdLink;
+            }
+
+            var imageNode = item.Descendants("img").FirstOrDefault();
+            var image = imageNode?.GetAttributeValue("v-lazy", null)
+                        ?? imageNode?.GetAttributeValue("data-src", null)
+                        ?? imageNode?.GetAttributeValue("src", null);
+            image = image?.Trim().Trim('\'');
+
+            var firstNode = item.Descendants("div").FirstOrDefault(d => d.HasClass("chara-first"));
+            var firstText = HttpUtility.HtmlDecode(firstNode?.InnerText.Trim() ?? string.Empty);
+
+            var title = string.Join(
+                " / ",
+                new[]
+                {
+                    nameText,
+                    TextOfClass(item, "chara-jpname"),
+                    TextOfClass(item, "chara-enname"),
+                    TextOfClass(item, "chara-nickname")
+                }.Where(part => !string.IsNullOrWhiteSpace(part))
+            );
+
+            var encodedName = HttpUtility.HtmlEncode(nameText);
+            var builder = new StringBuilder("<td align=\"center\">");
+
+            if (!string.IsNullOrWhiteSpace(image))
+            {
+                var picture =
+                    $"<img src=\"{HttpUtility.HtmlAttributeEncode(image)}\" width=\"100\" height=\"100\" alt=\"{encodedName}\">";
+                builder.Append(string.IsNullOrWhiteSpace(link)
+                    ? picture
+                    : $"<a href=\"{HttpUtility.HtmlAttributeEncode(link)}\" title=\"{HttpUtility.HtmlAttributeEncode(title)}\">{picture}</a>");
+            }
+
+            builder.Append($"<br><b>{encodedName}</b>");
+            if (!string.IsNullOrWhiteSpace(firstText))
+            {
+                builder.Append($"<br><sub>{HttpUtility.HtmlEncode(firstText)}</sub>");
+            }
+
+            builder.Append("</td>");
+            return builder.ToString();
         }
 
         private static string TextOfClass(HtmlNode root, string className)
@@ -879,6 +908,7 @@ internal partial class Program
                             string.IsNullOrWhiteSpace(HttpUtility.HtmlDecode(childNode.InnerText)))
                             break;
 
+                        NormalizeTableHeaderSpan(childNode);
                         ReplaceInlineHtmlHRef(childNode);
                         NormalizeTableCitations(childNode);
                         DecodeHtmlTextNodes(childNode);
@@ -904,6 +934,85 @@ internal partial class Program
                 (n.HasClass("mw-collapsible") && n.HasClass("nowraplinks"));
 
             return LooksLikeNav(table) || table.Descendants().Any(LooksLikeNav);
+        }
+
+        [GeneratedRegex(@"mailto:[^\s<>""]+", RegexOptions.IgnoreCase)]
+        private partial Regex GetMailToRegex();
+
+        [GeneratedRegex(@"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")]
+        private partial Regex GetEmailRegex();
+
+        private static readonly string[] PrivateFieldLabels =
+        [
+            "Email", "E-mail", "Mail", "邮箱", "电子邮箱", "电子邮件", "邮件地址"
+        ];
+
+        private static bool IsPrivateFieldLabel(string text)
+        {
+            var trimmed = text.Trim();
+            return PrivateFieldLabels.Any(label => string.Equals(label, trimmed, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private void SanitizePrivateInfo(HtmlNode node)
+        {
+            foreach (var row in node.Descendants("tr").ToList())
+            {
+                var cells = row.Elements("td").ToList();
+                if (cells.Count < 2) continue;
+                if (IsPrivateFieldLabel(cells[0].InnerText)) row.Remove();
+            }
+
+            foreach (var anchor in node.Descendants("a").ToList())
+            {
+                var href = anchor.GetAttributeValue("href", string.Empty);
+                if (href.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+                {
+                    anchor.Attributes.Remove("href");
+                }
+            }
+
+            foreach (var textNode in node.Descendants().Where(child => child.NodeType == HtmlNodeType.Text).ToList())
+            {
+                var original = textNode.InnerHtml;
+                var sanitized = GetEmailRegex().Replace(GetMailToRegex().Replace(original, string.Empty), string.Empty);
+                if (original != sanitized) textNode.InnerHtml = sanitized;
+            }
+        }
+
+        private static string GetSourceComment(string htmlFilePath)
+        {
+            var normalized = htmlFilePath.Replace('\\', '/');
+            var index = normalized.IndexOf("/Temp/", StringComparison.OrdinalIgnoreCase);
+            return index < 0 ? Path.GetFileName(normalized) : normalized[(index + "/Temp/".Length)..];
+        }
+
+        private static void NormalizeTableHeaderSpan(HtmlNode tableNode)
+        {
+            var rowSpans = tableNode.Descendants("tr")
+                .Select(row => row.Elements("td").Sum(GetCellSpan))
+                .Where(span => span > 0)
+                .ToList();
+            if (rowSpans.Count == 0) return;
+
+            var columnCount = rowSpans
+                .GroupBy(span => span)
+                .OrderByDescending(group => group.Count())
+                .First()
+                .Key;
+
+            foreach (var headerCell in tableNode.Descendants("th"))
+            {
+                if (GetCellSpan(headerCell) > columnCount)
+                {
+                    headerCell.SetAttributeValue("colspan", columnCount.ToString());
+                }
+            }
+        }
+
+        private static int GetCellSpan(HtmlNode cell)
+        {
+            var value = cell.GetAttributeValue("colspan", null);
+            return int.TryParse(value, out var span) && span > 0 ? span : 1;
         }
 
         private void ReplaceInlineHtmlHRef(HtmlNode node)
